@@ -1,0 +1,161 @@
+groups:
+  - name: ums.auth-service
+    interval: 30s
+    rules:
+
+      - alert: AuthServiceDown
+        expr: up{job="auth-service"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Auth Service is down"
+          description: "Auth Service pod {{ $labels.pod }} has been unreachable for 1 minute."
+          runbook: "https://wiki.company.com/runbooks/auth-service-down"
+
+      - alert: AuthServiceHighErrorRate
+        expr: |
+          rate(http_server_requests_seconds_count{
+            job="auth-service", status=~"5.."
+          }[5m]) /
+          rate(http_server_requests_seconds_count{job="auth-service"}[5m]) > 0.05
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "Auth Service error rate above 5%"
+          description: "Error rate is {{ $value | humanizePercentage }} over the last 5 minutes."
+          runbook: "https://wiki.company.com/runbooks/auth-service-errors"
+
+      - alert: AuthServiceHighLatency
+        expr: |
+          histogram_quantile(0.99,
+            rate(http_server_requests_seconds_bucket{job="auth-service"}[5m])
+          ) > 2
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Auth Service p99 latency > 2s"
+          description: "p99 latency is {{ $value }}s on {{ $labels.uri }}."
+
+      - alert: AuthServiceLoginBruteForce
+        expr: |
+          rate(http_server_requests_seconds_count{
+            job="auth-service", uri="/v1/auth/login", status="401"
+          }[5m]) > 5
+        for: 1m
+        labels:
+          severity: warning
+          team: security
+        annotations:
+          summary: "Possible brute-force on /v1/auth/login"
+          description: "More than 5 failed logins/sec in the last minute."
+          runbook: "https://wiki.company.com/runbooks/brute-force-response"
+
+      - alert: KinesisCircuitBreakerOpen
+        expr: |
+          kinesis_events_dropped_total{reason="circuit_open"} > 0
+        for: 2m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Kinesis circuit breaker is open in auth-service"
+          description: "Events are being dropped. Check Kinesis stream health."
+
+      - alert: AuthServiceJVMMemoryHigh
+        expr: |
+          jvm_memory_used_bytes{job="auth-service", area="heap"} /
+          jvm_memory_max_bytes{job="auth-service",  area="heap"} > 0.85
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Auth Service heap memory above 85%"
+          description: "Heap usage is {{ $value | humanizePercentage }}. Pod may OOM soon."
+
+  - name: ums.user-service
+    interval: 30s
+    rules:
+
+      - alert: UserServiceDown
+        expr: up{job="user-service"} == 0
+        for: 1m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "User Service is down"
+          runbook: "https://wiki.company.com/runbooks/user-service-down"
+
+      - alert: UserServiceHighErrorRate
+        expr: |
+          rate(http_server_requests_seconds_count{
+            job="user-service", status=~"5.."
+          }[5m]) /
+          rate(http_server_requests_seconds_count{job="user-service"}[5m]) > 0.05
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+        annotations:
+          summary: "User Service error rate above 5%"
+          description: "Error rate is {{ $value | humanizePercentage }}."
+
+      - alert: UserServiceHighLatency
+        expr: |
+          histogram_quantile(0.99,
+            rate(http_server_requests_seconds_bucket{job="user-service"}[5m])
+          ) > 1
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "User Service p99 latency > 1s"
+          description: "p99 latency is {{ $value }}s."
+
+      - alert: UserServiceCacheHitLow
+        expr: |
+          rate(cache_gets_total{job="user-service", result="hit"}[5m]) /
+          rate(cache_gets_total{job="user-service"}[5m]) < 0.5
+        for: 10m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "User Service Redis cache hit rate below 50%"
+          description: "Cache hit rate is {{ $value | humanizePercentage }}. Check Redis connectivity."
+
+  - name: ums.infrastructure
+    rules:
+
+      - alert: PostgresConnectionsHigh
+        expr: |
+          sum(hikaricp_connections_active{application=~"auth-service|user-service"}) /
+          sum(hikaricp_connections_max{application=~"auth-service|user-service"}) > 0.8
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "HikariCP connection pool above 80%"
+          description: "DB connection pool is {{ $value | humanizePercentage }} full."
+
+      - alert: PodRestartingFrequently
+        expr: |
+          rate(kube_pod_container_status_restarts_total{
+            namespace="ums-prod"
+          }[15m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Pod {{ $labels.pod }} is restarting frequently"
+          description: "Container {{ $labels.container }} has restarted in the last 15 minutes."

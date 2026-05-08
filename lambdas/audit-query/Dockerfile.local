@@ -1,0 +1,7 @@
+FROM node:20-alpine
+WORKDIR /app
+RUN npm install -g tsx
+RUN npm install express @aws-sdk/client-kinesis @aws-sdk/client-ses
+COPY src/ ./src/
+EXPOSE 3001
+CMD ["tsx", "src/local/server.ts"]

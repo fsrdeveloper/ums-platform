@@ -1,0 +1,135 @@
+name: User Service – CD
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'user-service/v*.*.*'
+    paths:
+      - 'services/user-service/**'
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REPOSITORY: ums/user-service
+  EKS_CLUSTER: ums-eks
+  NAMESPACE_STAGING: ums-staging
+  NAMESPACE_PROD: ums-prod
+
+jobs:
+  build-push:
+    name: Build & Push to ECR
+    runs-on: ubuntu-latest
+    outputs:
+      image-tag: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPOSITORY }}
+          tags: |
+            type=sha,prefix=
+            type=semver,pattern={{version}},enable=${{ startsWith(github.ref, 'refs/tags/') }}
+
+      - name: Build & push
+        uses: docker/build-push-action@v5
+        with:
+          context: services/user-service
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-staging:
+    name: Deploy to Staging
+    runs-on: ubuntu-latest
+    needs: build-push
+    if: github.ref == 'refs/heads/main'
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name ${{ env.EKS_CLUSTER }} --region ${{ env.AWS_REGION }}
+
+      - name: Deploy to staging
+        run: |
+          kubectl set image deployment/user-service \
+            user-service=${{ needs.build-push.outputs.image-tag }} \
+            -n ${{ env.NAMESPACE_STAGING }}
+          kubectl rollout status deployment/user-service \
+            -n ${{ env.NAMESPACE_STAGING }} --timeout=5m
+
+      - name: Smoke test
+        run: |
+          ENDPOINT=$(kubectl get svc user-service \
+            -n ${{ env.NAMESPACE_STAGING }} \
+            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+          curl -sf "http://${ENDPOINT}:8082/actuator/health" | jq -e '.status == "UP"'
+
+  deploy-production:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: build-push
+    if: startsWith(github.ref, 'refs/tags/user-service/v')
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PROD_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --name ${{ env.EKS_CLUSTER }} --region ${{ env.AWS_REGION }}
+
+      - name: Blue/green deploy
+        run: |
+          kubectl set image deployment/user-service-green \
+            user-service=${{ needs.build-push.outputs.image-tag }} \
+            -n ${{ env.NAMESPACE_PROD }}
+          kubectl rollout status deployment/user-service-green \
+            -n ${{ env.NAMESPACE_PROD }} --timeout=10m
+          kubectl patch service user-service \
+            -n ${{ env.NAMESPACE_PROD }} \
+            -p '{"spec":{"selector":{"slot":"green"}}}'
+
+      - name: Verify production
+        run: |
+          sleep 30
+          ENDPOINT=$(kubectl get svc user-service \
+            -n ${{ env.NAMESPACE_PROD }} \
+            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+          for i in {1..5}; do
+            curl -sf "http://${ENDPOINT}:8082/actuator/health" | \
+              jq -e '.status == "UP"' && break || sleep 10
+          done
+
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          kubectl patch service user-service \
+            -n ${{ env.NAMESPACE_PROD }} \
+            -p '{"spec":{"selector":{"slot":"blue"}}}'
+          echo "::error::Rolled back to blue slot"

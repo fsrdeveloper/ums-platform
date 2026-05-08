@@ -1,0 +1,20 @@
+{
+  "name": "ums-api-docs",
+  "version": "1.0.0",
+  "description": "UMS Platform API documentation \u2014 hosted on Redocly",
+  "private": true,
+  "scripts": {
+    "lint": "redocly lint openapi/auth-service.yaml openapi/user-service.yaml openapi/team-service.yaml --config .redocly-rules.yaml",
+    "preview": "redocly preview-docs openapi/auth-service.yaml --port 8091",
+    "preview:all": "redocly preview-docs",
+    "mock": "redocly mock --port 8080",
+    "mock:auth": "redocly mock openapi/auth-service.yaml --port 8081",
+    "mock:users": "redocly mock openapi/user-service.yaml --port 8082",
+    "mock:teams": "redocly mock openapi/team-service.yaml --port 8083",
+    "push": "redocly push --organization $REDOCLY_ORG",
+    "build": "mkdir -p dist && redocly build-docs openapi/auth-service.yaml -o dist/auth.html && redocly build-docs openapi/user-service.yaml -o dist/user.html && redocly build-docs openapi/team-service.yaml -o dist/team.html"
+  },
+  "devDependencies": {
+    "@redocly/cli": "^1.25.0"
+  }
+}

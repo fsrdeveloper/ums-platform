@@ -1,0 +1,85 @@
+# application-prod.yml – Auth Service production overrides
+spring:
+  datasource:
+    hikari:
+      maximum-pool-size: 30
+      minimum-idle: 10
+      connection-timeout: 30000
+      idle-timeout: 600000
+      max-lifetime: 1800000
+      leak-detection-threshold: 60000
+      connection-test-query: SELECT 1
+
+  jpa:
+    show-sql: false
+    open-in-view: false
+
+  data:
+    redis:
+      timeout: 1000ms
+      lettuce:
+        pool:
+          max-active: 20
+          max-idle: 10
+          min-idle: 5
+          max-wait: 1000ms
+
+server:
+  tomcat:
+    threads:
+      max: 200
+      min-spare: 20
+    max-connections: 10000
+    accept-count: 100
+    connection-timeout: 20000
+  error:
+    include-message: never
+    include-binding-errors: never
+    include-stacktrace: never
+    include-exception: false
+  # Enable HTTP/2
+  http2:
+    enabled: true
+  # Security headers
+  servlet:
+    session:
+      cookie:
+        secure: true
+        http-only: true
+        same-site: strict
+
+management:
+  endpoints:
+    web:
+      exposure:
+        # Only expose what's needed – never expose env, beans, heapdump in prod
+        include: health,prometheus,info
+      base-path: /internal
+  endpoint:
+    health:
+      show-details: never
+      probes:
+        enabled: true
+  server:
+    # Bind management endpoints to a separate internal port
+    port: 8090
+  metrics:
+    tags:
+      application: auth-service
+      environment: production
+
+logging:
+  level:
+    com.ums: INFO
+    org.springframework.security: WARN
+    org.hibernate.SQL: WARN
+  pattern:
+    console: >-
+      {"timestamp":"%d{yyyy-MM-dd'T'HH:mm:ss.SSSZ}",
+       "level":"%level",
+       "service":"auth-service",
+       "traceId":"%X{traceId}",
+       "spanId":"%X{spanId}",
+       "thread":"%thread",
+       "logger":"%logger{36}",
+       "message":"%message"}%n

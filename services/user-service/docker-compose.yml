@@ -1,0 +1,55 @@
+version: '3.9'
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ums_users
+      POSTGRES_USER: ums
+      POSTGRES_PASSWORD: ums
+    ports:
+      - "5433:5432"   # 5433 to avoid clash with auth-service postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ums"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6380:6379"   # 6380 to avoid clash with auth-service redis
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+
+  localstack:
+    image: localstack/localstack:3.3
+    ports:
+      - "4567:4566"
+    environment:
+      SERVICES: kinesis
+      DEFAULT_REGION: us-east-1
+    volumes:
+      - ./scripts/localstack-init.sh:/etc/localstack/init/ready.d/init.sh
+
+  user-service:
+    build: .
+    ports:
+      - "8082:8082"
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/ums_users
+      DB_USER: ums
+      DB_PASSWORD: ums
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      JWT_SECRET: change-me-in-production-must-be-at-least-256-bits-long
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      KINESIS_STREAM_NAME: ums-domain-events
+      AWS_ENDPOINT_URL: http://localstack:4566
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy

@@ -1,0 +1,40 @@
+version: '3.9'
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ums_teams
+      POSTGRES_USER: ums
+      POSTGRES_PASSWORD: ums
+    ports: ["5434:5432"]
+    healthcheck:
+      test: ["CMD-SHELL","pg_isready -U ums"]
+      interval: 10s
+  redis:
+    image: redis:7-alpine
+    ports: ["6381:6379"]
+  localstack:
+    image: localstack/localstack:3.3
+    ports: ["4568:4566"]
+    environment:
+      SERVICES: kinesis
+      DEFAULT_REGION: us-east-1
+  team-service:
+    build: .
+    ports: ["8083:8083"]
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/ums_teams
+      DB_USER: ums
+      DB_PASSWORD: ums
+      REDIS_HOST: redis
+      JWT_SECRET: change-me-in-production-must-be-at-least-256-bits-long
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      KINESIS_STREAM_NAME: ums-domain-events
+      AWS_ENDPOINT_URL: http://localstack:4566
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started

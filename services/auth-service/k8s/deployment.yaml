@@ -1,0 +1,325 @@
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: auth-service
+  namespace: ums-prod
+  annotations:
+    eks.amazonaws.com/role-arn: "${AUTH_SERVICE_ROLE_ARN}"
+
+---
+# Network policy – auth-service can only receive traffic from the API gateway
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: auth-service
+  namespace: ums-prod
+spec:
+  podSelector:
+    matchLabels:
+      app: auth-service
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: api-gateway
+      ports:
+        - port: 8081
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - port: 8090  # management/prometheus port
+  egress:
+    - to: []   # allow all egress (RDS, Redis, Kinesis, Secrets Manager via VPC endpoints)
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: auth-service
+  namespace: ums-prod
+  labels:
+    app: auth-service
+    slot: blue
+    version: "${IMAGE_TAG}"
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: auth-service
+      slot: blue
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app: auth-service
+        slot: blue
+        version: "${IMAGE_TAG}"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8090"
+        prometheus.io/path: "/internal/prometheus"
+    spec:
+      serviceAccountName: auth-service
+      automountServiceAccountToken: true
+
+      # Security context – run as non-root, read-only filesystem
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+
+      # Spread across AZs for HA
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: auth-service
+
+      containers:
+        - name: auth-service
+          image: "${ECR_REGISTRY}/ums/auth-service:${IMAGE_TAG}"
+          imagePullPolicy: Always
+
+          ports:
+            - name: http
+              containerPort: 8081
+            - name: management
+              containerPort: 8090
+
+          # Container-level security context
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 1000
+            capabilities:
+              drop: ["ALL"]
+
+          env:
+            - name: SPRING_PROFILES_ACTIVE
+              value: "prod"
+            - name: AWS_REGION
+              value: "us-east-1"
+            - name: KINESIS_STREAM_NAME
+              value: "ums-domain-events-prod"
+            # All secrets injected from K8s Secret (populated by External Secrets Operator from ASM)
+            - name: DB_URL
+              valueFrom:
+                secretKeyRef:
+                  name: auth-service-secrets
+                  key: db-url
+            - name: DB_USER
+              valueFrom:
+                secretKeyRef:
+                  name: auth-service-secrets
+                  key: db-user
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: auth-service-secrets
+                  key: db-password
+            - name: REDIS_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: auth-service-secrets
+                  key: redis-host
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: auth-service-secrets
+                  key: redis-password
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: auth-service-secrets
+                  key: jwt-secret
+            # JVM tuning for container
+            - name: JAVA_OPTS
+              value: >-
+                -XX:+UseContainerSupport
+                -XX:MaxRAMPercentage=75.0
+                -XX:+EnableDynamicAgentLoading
+                -XX:+ExitOnOutOfMemoryError
+                -Djava.security.egd=file:/dev/./urandom
+
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+
+          # Separate liveness and readiness probes
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: management
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            failureThreshold: 3
+            successThreshold: 1
+
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: management
+            initialDelaySeconds: 60
+            periodSeconds: 30
+            failureThreshold: 3
+
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: management
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 18   # 90s startup budget
+
+          # Writable tmp dirs needed by Spring Boot (read-only FS everywhere else)
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: logs
+              mountPath: /app/logs
+
+          lifecycle:
+            preStop:
+              exec:
+                # Drain in-flight requests before K8s removes the pod from service
+                command: ["sh", "-c", "sleep 10"]
+
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: logs
+          emptyDir: {}
+
+      # Graceful termination: 60s for in-flight requests + preStop sleep
+      terminationGracePeriodSeconds: 70
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: auth-service
+  namespace: ums-prod
+spec:
+  selector:
+    app: auth-service
+    slot: blue
+  ports:
+    - name: http
+      port: 8081
+      targetPort: http
+    - name: management
+      port: 8090
+      targetPort: management
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: auth-service
+  namespace: ums-prod
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: auth-service
+  minReplicas: 2
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300   # Don't scale down too fast
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 60
+
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: auth-service
+  namespace: ums-prod
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: auth-service
+
+---
+# External Secrets Operator – syncs AWS Secrets Manager → K8s Secret
+apiVersion: external-secrets.io/v1beta1
+kind: ExternalSecret
+metadata:
+  name: auth-service-secrets
+  namespace: ums-prod
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    name: aws-secrets-manager
+    kind: ClusterSecretStore
+  target:
+    name: auth-service-secrets
+    creationPolicy: Owner
+  data:
+    - secretKey: db-url
+      remoteRef:
+        key: ums/auth-service/prod
+        property: db-url
+    - secretKey: db-user
+      remoteRef:
+        key: ums/auth-service/prod
+        property: db-user
+    - secretKey: db-password
+      remoteRef:
+        key: ums/auth-service/prod
+        property: db-password
+    - secretKey: redis-host
+      remoteRef:
+        key: ums/auth-service/prod
+        property: redis-host
+    - secretKey: redis-password
+      remoteRef:
+        key: ums/auth-service/prod
+        property: redis-password
+    - secretKey: jwt-secret
+      remoteRef:
+        key: ums/auth-service/prod
+        property: jwt-secret

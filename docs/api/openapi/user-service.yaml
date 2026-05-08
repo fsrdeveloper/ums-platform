@@ -1,0 +1,605 @@
+openapi: 3.1.0
+info:
+  title: UMS User Service
+  version: 1.0.0
+  description: |
+    User profile management for the UMS platform.
+
+    **Handles:** User CRUD · Role assignment · Status management (suspend/activate/delete)
+
+    **Profile creation:** Profiles are created **asynchronously** when the Kinesis
+    consumer processes `USER_REGISTERED` events from Auth Service. After `POST /auth/register`,
+    the profile appears in this API within a few seconds.
+
+    **Soft delete:** `DELETE /users/{id}` sets `status=DELETED`. The record is retained
+    for audit trail. Personal data can be anonymised on request.
+  contact:
+    name: Squad Alpha — Identity
+    email: squad-alpha@ums.company.com
+
+servers:
+  - url: http://localhost:8080/v1
+    description: "Local — API Gateway (docker compose up)"
+  - url: http://localhost:8082/v1
+    description: "Local — direct service port (debug only, bypass gateway)"
+  - url: https://staging-api.ums.company.com/v1
+    description: Staging
+  - url: https://api.ums.company.com/v1
+    description: Production
+
+security:
+  - BearerAuth: []
+
+tags:
+  - name: Users
+    description: User profile CRUD and status management
+  - name: Roles
+    description: Global role assignment (ADMIN / MEMBER / VIEWER)
+
+paths:
+  /users:
+    get:
+      operationId: listUsers
+      summary: List users
+      description: |
+        Paginated, searchable list of all non-deleted users.
+        Requires `users:read` permission (ADMIN role).
+      tags: [Users]
+      parameters:
+        - name: query
+          in: query
+          description: Full-text search across firstName, lastName, email
+          schema:
+            type: string
+            example: alice
+        - name: status
+          in: query
+          description: Filter by status
+          schema:
+            type: string
+            enum: [ACTIVE, SUSPENDED, DELETED]
+        - name: page
+          in: query
+          schema: { type: integer, default: 0, minimum: 0 }
+        - name: size
+          in: query
+          schema: { type: integer, default: 20, minimum: 1, maximum: 100 }
+      responses:
+        '200':
+          description: Paginated user list
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserPage'
+              example:
+                content:
+                  - id: 55e8afa7-edad-440b-a444-de5179e00525
+                    email: alice@example.com
+                    firstName: Alice
+                    lastName: Smith
+                    fullName: Alice Smith
+                    status: ACTIVE
+                    roles:
+                      - id: b3f1c9d2-8a4e-4b2f-9c1d-7e5f6a3b2c1d
+                        name: MEMBER
+                        description: Standard user access
+                    createdAt: '2026-05-01T09:00:00Z'
+                    updatedAt: '2026-05-01T09:00:00Z'
+                  - id: f47ac10b-58cc-4372-a567-0e02b2c3d479
+                    email: admin@example.com
+                    firstName: Admin
+                    lastName: User
+                    fullName: Admin User
+                    status: ACTIVE
+                    roles:
+                      - id: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+                        name: ADMIN
+                        description: Full system access
+                    createdAt: '2026-04-15T08:00:00Z'
+                    updatedAt: '2026-04-15T08:00:00Z'
+                totalElements: 42
+                totalPages: 3
+                number: 0
+                size: 20
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+    post:
+      operationId: createUser
+      summary: Create a user (admin)
+      description: |
+        Admin-initiated user creation. For self-registration use `POST /auth/register`.
+        Publishes `USER_CREATED` to Kinesis.
+      tags: [Users]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateUserRequest'
+            example:
+              email: bob@example.com
+              firstName: Bob
+              lastName: Jones
+      responses:
+        '201':
+          description: User created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+              example:
+                id: c2d3e4f5-a6b7-4c8d-9e0f-1a2b3c4d5e6f
+                email: bob@example.com
+                firstName: Bob
+                lastName: Jones
+                fullName: Bob Jones
+                status: ACTIVE
+                roles:
+                  - id: b3f1c9d2-8a4e-4b2f-9c1d-7e5f6a3b2c1d
+                    name: MEMBER
+                    description: Standard user access
+                createdAt: '2026-05-07T10:30:00Z'
+                updatedAt: '2026-05-07T10:30:00Z'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+
+  /users/{id}:
+    get:
+      operationId: getUser
+      summary: Get user by ID
+      description: Requires `users:read` permission, or the requesting user must be viewing their own profile.
+      tags: [Users]
+      parameters:
+        - $ref: '#/components/parameters/UserId'
+      responses:
+        '200':
+          description: User found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+              example:
+                id: 55e8afa7-edad-440b-a444-de5179e00525
+                email: alice@example.com
+                firstName: Alice
+                lastName: Smith
+                fullName: Alice Smith
+                status: ACTIVE
+                roles:
+                  - id: b3f1c9d2-8a4e-4b2f-9c1d-7e5f6a3b2c1d
+                    name: MEMBER
+                    description: Standard user access
+                createdAt: '2026-05-01T09:00:00Z'
+                updatedAt: '2026-05-07T14:22:00Z'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    patch:
+      operationId: updateUser
+      summary: Update user fields
+      description: |
+        Partial update — only provided fields are changed.
+        Requires `users:write` permission, or the requesting user must be updating their own profile.
+        Publishes `USER_UPDATED` to Kinesis. Redis profile cache evicted immediately.
+      tags: [Users]
+      parameters:
+        - $ref: '#/components/parameters/UserId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateUserRequest'
+            example:
+              firstName: Alicia
+              phone: '+44 7700 900123'
+      responses:
+        '200':
+          description: User updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+              example:
+                id: 55e8afa7-edad-440b-a444-de5179e00525
+                email: alice@example.com
+                firstName: Alicia
+                lastName: Smith
+                fullName: Alicia Smith
+                status: ACTIVE
+                roles:
+                  - id: b3f1c9d2-8a4e-4b2f-9c1d-7e5f6a3b2c1d
+                    name: MEMBER
+                    description: Standard user access
+                createdAt: '2026-05-01T09:00:00Z'
+                updatedAt: '2026-05-07T15:45:00Z'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    delete:
+      operationId: deleteUser
+      summary: Soft-delete a user
+      description: |
+        Sets `status=DELETED`. The record is retained for audit trail purposes.
+        All active sessions are revoked. Publishes `USER_DELETED` to Kinesis.
+
+        To fully anonymise personal data (right-to-erasure), see the runbook
+        in the internal documentation.
+      tags: [Users]
+      parameters:
+        - $ref: '#/components/parameters/UserId'
+      responses:
+        '204':
+          description: User soft-deleted — status is DELETED, record retained
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /users/{id}/suspend:
+    post:
+      operationId: suspendUser
+      summary: Suspend a user account
+      description: |
+        Sets `status=SUSPENDED`. Revokes all active Redis sessions immediately.
+        The user cannot log in until reactivated. Publishes `USER_SUSPENDED` to Kinesis.
+        Logged to audit_logs with actor and IP.
+      tags: [Users]
+      parameters:
+        - $ref: '#/components/parameters/UserId'
+      responses:
+        '204':
+          description: User suspended — all sessions revoked
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: User is already suspended or deleted
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                status: 409
+                title: Conflict
+                detail: User is already SUSPENDED
+                code: INVALID_STATUS_TRANSITION
+
+  /users/{id}/activate:
+    post:
+      operationId: activateUser
+      summary: Reactivate a suspended user
+      description: Sets `status=ACTIVE`. User can log in again. Publishes `USER_ACTIVATED` to Kinesis.
+      tags: [Users]
+      parameters:
+        - $ref: '#/components/parameters/UserId'
+      responses:
+        '204':
+          description: User reactivated
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /users/{id}/roles:
+    get:
+      operationId: getUserRoles
+      summary: List user roles
+      description: Returns all global roles assigned to the user, including associated permissions.
+      tags: [Roles]
+      parameters:
+        - $ref: '#/components/parameters/UserId'
+      responses:
+        '200':
+          description: Assigned roles
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RoleResponse'
+              example:
+                - id: b3f1c9d2-8a4e-4b2f-9c1d-7e5f6a3b2c1d
+                  name: MEMBER
+                  description: Standard user access
+                  permissions:
+                    - resource: users
+                      action: read
+                    - resource: teams
+                      action: read
+                    - resource: teams
+                      action: write
+
+    post:
+      operationId: assignRole
+      summary: Assign a role to a user
+      description: |
+        Assigns a global platform role. User will receive the permissions associated with
+        this role on next login (JWT is re-issued with updated claims).
+      tags: [Roles]
+      parameters:
+        - $ref: '#/components/parameters/UserId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role:
+                  type: string
+                  enum: [ADMIN, MEMBER, VIEWER]
+                  example: ADMIN
+      responses:
+        '200':
+          description: Updated role list
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RoleResponse'
+              example:
+                - id: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+                  name: ADMIN
+                  description: Full system access
+                  permissions:
+                    - resource: users
+                      action: read
+                    - resource: users
+                      action: write
+                    - resource: users
+                      action: delete
+                    - resource: teams
+                      action: read
+                    - resource: teams
+                      action: write
+                    - resource: teams
+                      action: delete
+                    - resource: audit
+                      action: read
+                    - resource: roles
+                      action: assign
+
+  /users/{id}/roles/{roleName}:
+    delete:
+      operationId: revokeRole
+      summary: Revoke a role
+      description: Removes the role from the user. Role changes take effect on next login.
+      tags: [Roles]
+      parameters:
+        - $ref: '#/components/parameters/UserId'
+        - name: roleName
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [ADMIN, MEMBER, VIEWER]
+      responses:
+        '200':
+          description: Updated role list after revocation
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RoleResponse'
+              example: []
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT from `POST /auth/login`. Must have `users:read` for GET, `users:write` for mutation.
+
+  headers:
+    XRequestId:
+      description: Request correlation ID for distributed tracing
+      schema:
+        type: string
+        format: uuid
+        example: 7f3a9c12-4e5b-4f8d-9a2b-1c3d4e5f6a7b
+
+  parameters:
+    UserId:
+      name: id
+      in: path
+      required: true
+      description: User UUID
+      schema:
+        type: string
+        format: uuid
+        example: 55e8afa7-edad-440b-a444-de5179e00525
+
+  schemas:
+    UserResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: 55e8afa7-edad-440b-a444-de5179e00525
+        email:
+          type: string
+          format: email
+          example: alice@example.com
+        firstName:
+          type: string
+          example: Alice
+        lastName:
+          type: string
+          example: Smith
+        fullName:
+          type: string
+          description: Computed — firstName + lastName
+          example: Alice Smith
+        status:
+          type: string
+          enum: [ACTIVE, SUSPENDED, DELETED]
+          example: ACTIVE
+        roles:
+          type: array
+          items:
+            $ref: '#/components/schemas/RoleResponse'
+        createdAt:
+          type: string
+          format: date-time
+          example: '2026-05-01T09:00:00Z'
+        updatedAt:
+          type: string
+          format: date-time
+          example: '2026-05-07T14:22:00Z'
+
+    UserPage:
+      type: object
+      properties:
+        content:
+          type: array
+          items:
+            $ref: '#/components/schemas/UserResponse'
+        totalElements:
+          type: integer
+          example: 42
+        totalPages:
+          type: integer
+          example: 3
+        number:
+          type: integer
+          example: 0
+        size:
+          type: integer
+          example: 20
+
+    CreateUserRequest:
+      type: object
+      required: [email, firstName, lastName]
+      properties:
+        email:
+          type: string
+          format: email
+          example: bob@example.com
+        firstName:
+          type: string
+          maxLength: 100
+          example: Bob
+        lastName:
+          type: string
+          maxLength: 100
+          example: Jones
+
+    UpdateUserRequest:
+      type: object
+      description: All fields optional — only provided fields are updated
+      properties:
+        firstName:
+          type: string
+          maxLength: 100
+          example: Alicia
+        lastName:
+          type: string
+          maxLength: 100
+        phone:
+          type: string
+          maxLength: 30
+          example: '+44 7700 900123'
+
+    RoleResponse:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+          example: b3f1c9d2-8a4e-4b2f-9c1d-7e5f6a3b2c1d
+        name:
+          type: string
+          enum: [ADMIN, MEMBER, VIEWER]
+          example: MEMBER
+        description:
+          type: string
+          example: Standard user access
+        permissions:
+          type: array
+          items:
+            type: object
+            properties:
+              resource:
+                type: string
+                example: teams
+              action:
+                type: string
+                example: write
+
+    ProblemDetail:
+      type: object
+      description: RFC 7807 Problem Details
+      properties:
+        status: { type: integer, example: 404 }
+        title:  { type: string,  example: Not Found }
+        detail: { type: string,  example: User with id 55e8afa7 was not found }
+        type:   { type: string,  format: uri }
+        code:   { type: string,  example: USER_NOT_FOUND }
+
+  responses:
+    Unauthorized:
+      description: Token missing, invalid, or expired
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            status: 401
+            title: Unauthorized
+            detail: JWT token has expired
+            code: TOKEN_EXPIRED
+    Forbidden:
+      description: Valid token but insufficient permissions
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            status: 403
+            title: Forbidden
+            detail: users:write permission required
+            code: INSUFFICIENT_PERMISSIONS
+    NotFound:
+      description: Resource not found
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            status: 404
+            title: Not Found
+            detail: User with the specified ID was not found
+            code: USER_NOT_FOUND
+    Conflict:
+      description: Resource already exists
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            status: 409
+            title: Conflict
+            detail: Email address is already registered
+            code: EMAIL_ALREADY_EXISTS
+    ValidationError:
+      description: Request body validation failed
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            status: 400
+            title: Bad Request
+            detail: email must be a valid email address
+            code: VALIDATION_ERROR

@@ -1,0 +1,14 @@
+{
+  "name": "@ums/domain-events",
+  "version": "1.0.0",
+  "description": "Shared domain event types for UMS – used by Lambdas, React frontend, and React Native",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.3"
+  }
+}

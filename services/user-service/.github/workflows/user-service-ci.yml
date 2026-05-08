@@ -1,0 +1,98 @@
+name: User Service – CI
+
+on:
+  pull_request:
+    paths:
+      - 'services/user-service/**'
+
+concurrency:
+  group: user-service-ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: maven
+      - name: Run tests
+        working-directory: services/user-service
+        run: mvn verify -Pci --no-transfer-progress
+        env:
+          TESTCONTAINERS_RYUK_DISABLED: true
+      - name: Upload coverage
+        uses: codecov/codecov-action@v4
+        with:
+          files: services/user-service/target/site/jacoco/jacoco.xml
+          flags: user-service
+      - name: Enforce 80% coverage
+        working-directory: services/user-service
+        run: |
+          COV=$(cat target/site/jacoco/jacoco.csv | awk -F',' 'NR>1 {m+=$4;c+=$5} END {printf "%.0f", c/(c+m)*100}')
+          echo "Coverage: ${COV}%"; [ "$COV" -ge 80 ] || exit 1
+      - name: Publish test report
+        uses: dorny/test-reporter@v1
+        if: always()
+        with:
+          name: User Service Tests
+          path: services/user-service/target/surefire-reports/*.xml
+          reporter: java-junit
+
+  lint:
+    name: Code Quality & Security
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+          cache: maven
+      - run: mvn checkstyle:check --no-transfer-progress
+        working-directory: services/user-service
+      - run: mvn spotbugs:check --no-transfer-progress
+        working-directory: services/user-service
+      - run: mvn org.owasp:dependency-check-maven:check -DfailBuildOnCVSS=7 --no-transfer-progress
+        working-directory: services/user-service
+      - name: Secret scanning
+        uses: trufflesecurity/trufflehog@main
+        with:
+          path: services/user-service
+          base: ${{ github.event.repository.default_branch }}
+          head: HEAD
+
+  build-scan:
+    name: Build & Scan Image
+    runs-on: ubuntu-latest
+    needs: [test, lint]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build image
+        uses: docker/build-push-action@v5
+        with:
+          context: services/user-service
+          push: false
+          tags: ums/user-service:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          outputs: type=docker,dest=/tmp/user-service.tar
+      - name: Trivy scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          input: /tmp/user-service.tar
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+          ignore-unfixed: true
+          format: sarif
+          output: trivy-results.sarif
+      - name: Upload Trivy SARIF
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-results.sarif

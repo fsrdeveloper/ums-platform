@@ -1,0 +1,6 @@
+FROM node:20-alpine
+WORKDIR /app
+RUN npm install -g tsx
+RUN npm install @aws-sdk/client-kinesis @aws-sdk/client-ses
+COPY src/ ./src/
+CMD ["tsx", "src/local/server.ts"]

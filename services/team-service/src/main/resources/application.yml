@@ -1,0 +1,49 @@
+spring:
+  application:
+    name: team-service
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/ums_teams}
+    username: ${DB_USER:ums}
+    password: ${DB_PASSWORD:ums}
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 5
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    show-sql: false
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+        default_schema: teams
+    baseline-on-migrate: true
+    schemas: teams
+    default-schema: teams
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+server:
+  port: 8083
+jwt:
+  secret: ${JWT_SECRET:change-me-in-production-must-be-at-least-256-bits-long}
+  issuer: ums-auth-service
+aws:
+  region: ${AWS_REGION:us-east-1}
+  kinesis:
+    stream-name: ${KINESIS_STREAM_NAME:ums-domain-events}
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,prometheus
+  server:
+    port: 8090
+springdoc:
+  api-docs:
+    path: /api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+logging:
+  level:
+    com.ums: ${LOG_LEVEL:INFO}

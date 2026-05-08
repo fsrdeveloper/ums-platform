@@ -1,0 +1,311 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# UMS Platform — Full local stack
+#
+# Replaces ALL AWS managed services with free local equivalents:
+#   AWS RDS PostgreSQL   → postgres:16-alpine
+#   AWS ElastiCache      → redis:7-alpine
+#   AWS Kinesis          → LocalStack (free tier)
+#   AWS OpenSearch       → opensearchproject/opensearch
+#   AWS S3               → LocalStack (free tier)
+#   AWS Secrets Manager  → environment variables
+#   AWS EKS              → plain Docker containers
+#   AWS Lambda           → Node.js process (run separately)
+#
+# Usage:
+#   docker compose up -d          # start everything
+#   docker compose logs -f        # follow all logs
+#   docker compose down -v        # stop and remove volumes
+# ─────────────────────────────────────────────────────────────────────────────
+
+networks:
+  ums:
+    driver: bridge
+
+# ── Shared volumes ─────────────────────────────────────────────────────────────
+volumes:
+  postgres_data:
+  redis_data:
+  localstack_data:
+  opensearch_data:
+
+services:
+
+  # ── PostgreSQL ────────────────────────────────────────────────────────────────
+  # Single instance hosts all three schemas: auth, users, teams
+  # In production this is RDS Multi-AZ — locally one container is fine
+  postgres:
+    image: postgres:16-alpine
+    container_name: ums-postgres
+    environment:
+      POSTGRES_DB:       ums
+      POSTGRES_USER:     ums
+      POSTGRES_PASSWORD: ums_local_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/postgres-init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ums -d ums"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [ums]
+
+  # ── Redis ─────────────────────────────────────────────────────────────────────
+  # Replaces AWS ElastiCache
+  # Used for: token blacklisting, user profile cache, rate limit counters
+  redis:
+    image: redis:7-alpine
+    container_name: ums-redis
+    command: redis-server --requirepass ums_redis_password --maxmemory 256mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "ums_redis_password", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks: [ums]
+
+  # ── LocalStack ────────────────────────────────────────────────────────────────
+  # Replaces: AWS Kinesis, AWS S3, AWS SES (for Lambda testing)
+  # Free tier supports: kinesis, s3, ses, sqs, iam, sts
+  localstack:
+    image: localstack/localstack:3.3
+    container_name: ums-localstack
+    ports:
+      - "4566:4566"
+    environment:
+      SERVICES:           kinesis,s3,ses,sqs
+      DEFAULT_REGION:     us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+      PERSISTENCE:        1
+    volumes:
+      - localstack_data:/var/lib/localstack
+      - ./scripts/localstack-init.sh:/etc/localstack/init/ready.d/01-init.sh
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4566/_localstack/health"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    networks: [ums]
+
+  # ── OpenSearch ────────────────────────────────────────────────────────────────
+  # Replaces AWS OpenSearch Service
+  # Receives audit events — in production Firehose delivers here automatically
+  # Locally we skip Firehose and write directly (or just use it for queries)
+  opensearch:
+    image: opensearchproject/opensearch:2.11.0
+    container_name: ums-opensearch
+    environment:
+      discovery.type:              single-node
+      OPENSEARCH_INITIAL_ADMIN_PASSWORD: UmsLocal@123      # min 8 chars + special
+      plugins.security.disabled:   "true"                  # disable auth locally
+      OPENSEARCH_JAVA_OPTS:        "-Xms256m -Xmx256m"
+    ports:
+      - "9200:9200"
+    volumes:
+      - opensearch_data:/usr/share/opensearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health | grep -v '\"status\":\"red\"'"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+    networks: [ums]
+
+  # ── Auth Service ──────────────────────────────────────────────────────────────
+  auth-service:
+    build:
+      context: services/auth-service
+      dockerfile: Dockerfile
+    container_name: ums-auth-service
+    ports:
+      - "8081:8081"
+    environment:
+      SPRING_PROFILES_ACTIVE: local
+      DB_URL:              jdbc:postgresql://postgres:5432/ums
+      DB_USER:             ums
+      DB_PASSWORD:         ums_local_password
+      REDIS_HOST:          redis
+      REDIS_PORT:          6379
+      REDIS_PASSWORD:      ums_redis_password
+      JWT_SECRET:          local-dev-jwt-secret-change-in-production-min-32-chars
+      AWS_REGION:          us-east-1
+      AWS_ACCESS_KEY_ID:   test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_ENDPOINT_URL:    http://localstack:4566
+      KINESIS_STREAM_NAME: ums-domain-events
+      AWS_CBOR_DISABLE:    "1"
+      OPENSEARCH_URL:      http://opensearch:9200
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+    networks: [ums]
+
+  # ── User Service ──────────────────────────────────────────────────────────────
+  user-service:
+    build:
+      context: services/user-service
+      dockerfile: Dockerfile
+    container_name: ums-user-service
+    ports:
+      - "8082:8082"
+    environment:
+      SPRING_PROFILES_ACTIVE: local
+      DB_URL:              jdbc:postgresql://postgres:5432/ums
+      DB_USER:             ums
+      DB_PASSWORD:         ums_local_password
+      REDIS_HOST:          redis
+      REDIS_PORT:          6379
+      REDIS_PASSWORD:      ums_redis_password
+      JWT_SECRET:          local-dev-jwt-secret-change-in-production-min-32-chars
+      AWS_REGION:          us-east-1
+      AWS_ACCESS_KEY_ID:   test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_ENDPOINT_URL:    http://localstack:4566
+      KINESIS_STREAM_NAME: ums-domain-events
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+      auth-service:
+        condition: service_started
+    networks: [ums]
+
+  # ── Team Service ──────────────────────────────────────────────────────────────
+  team-service:
+    build:
+      context: services/team-service
+      dockerfile: Dockerfile
+    container_name: ums-team-service
+    ports:
+      - "8083:8083"
+    environment:
+      SPRING_PROFILES_ACTIVE: local
+      DB_URL:              jdbc:postgresql://postgres:5432/ums
+      DB_USER:             ums
+      DB_PASSWORD:         ums_local_password
+      REDIS_HOST:          redis
+      REDIS_PORT:          6379
+      REDIS_PASSWORD:      ums_redis_password
+      JWT_SECRET:          local-dev-jwt-secret-change-in-production-min-32-chars
+      AWS_REGION:          us-east-1
+      AWS_ACCESS_KEY_ID:   test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_ENDPOINT_URL:    http://localstack:4566
+      KINESIS_STREAM_NAME: ums-domain-events
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+    networks: [ums]
+
+  # ── API Gateway ───────────────────────────────────────────────────────────────
+  api-gateway:
+    build:
+      context: services/api-gateway
+      dockerfile: Dockerfile
+    container_name: ums-api-gateway
+    ports:
+      - "8080:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: local
+      JWT_SECRET:          local-dev-jwt-secret-change-in-production-min-32-chars
+      AUDIT_LAMBDA_URL:    http://audit-query:3001
+    depends_on:
+      auth-service:
+        condition: service_started
+      user-service:
+        condition: service_started
+      team-service:
+        condition: service_started
+    networks: [ums]
+
+  # ── React Web App ─────────────────────────────────────────────────────────────
+  web:
+    image: node:20-alpine
+    container_name: ums-web
+    working_dir: /app
+    command: sh -c "npm install --legacy-peer-deps && npm run dev -- --host 0.0.0.0"
+    ports:
+      - "4200:4200"
+    volumes:
+      - ./apps/web:/app
+      - /app/node_modules
+    environment:
+      VITE_API_URL: http://localhost:8080/v1
+    networks: [ums]
+
+  # ── Jaeger Distributed Tracing ──────────────────────────────────────────────
+  jaeger:
+    image: jaegertracing/all-in-one:1.56
+    container_name: ums-jaeger
+    ports:
+      - "16686:16686"  # Jaeger UI
+      - "4317:4317"    # OTLP gRPC
+      - "4318:4318"    # OTLP HTTP
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    networks: [ums]
+
+  # ── Email Notification Lambda (local runner) ──────────────────────────────────
+  email-notification:
+    build:
+      context: ./lambdas/email-notification
+      dockerfile: Dockerfile.local
+    container_name: ums-email-notification
+    environment:
+      KINESIS_STREAM_NAME: ums-domain-events
+      AWS_REGION:          us-east-1
+      AWS_ACCESS_KEY_ID:   test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_ENDPOINT_URL:    http://localstack:4566
+      SES_FROM_ADDRESS:    noreply@ums.company.com
+      OPENSEARCH_ENDPOINT: http://opensearch:9200
+      OPENSEARCH_INDEX:    ums-audit
+    depends_on:
+      localstack:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+    networks: [ums]
+
+  # ── Audit Query Lambda (local HTTP server) ────────────────────────────────────
+  audit-query:
+    build:
+      context: ./lambdas/audit-query
+      dockerfile: Dockerfile.local
+    container_name: ums-audit-query
+    ports:
+      - "3001:3001"
+    environment:
+      PORT:                 3001
+      OPENSEARCH_ENDPOINT:  http://opensearch:9200
+      OPENSEARCH_INDEX:     ums-audit
+      JWT_SECRET:           local-dev-jwt-secret-change-in-production-min-32-chars
+      AWS_REGION:           us-east-1
+    depends_on:
+      opensearch:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3001/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    networks: [ums]

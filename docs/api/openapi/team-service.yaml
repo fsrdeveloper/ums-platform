@@ -1,0 +1,496 @@
+openapi: 3.1.0
+info:
+  title: UMS Team Service
+  version: 1.0.0
+  description: |
+    Team management for the UMS platform.
+
+    **Handles:** Team CRUD · Member management · Per-team role model
+
+    **Role-per-team model:** A user can be `ADMIN` in Team A and `MEMBER` in Team B.
+    The `role` field on `team_members` is independent of the global platform role on the JWT.
+
+    **Kinesis events:** `TEAM_CREATED` · `TEAM_MEMBER_ADDED` · `TEAM_MEMBER_REMOVED`
+    are published on every mutation, picked up by the audit service.
+  contact:
+    name: Squad Beta — Collaboration
+    email: squad-beta@ums.company.com
+
+servers:
+  - url: http://localhost:8080/v1
+    description: "Local — API Gateway (docker compose up)"
+  - url: http://localhost:8083/v1
+    description: "Local — direct service port (debug only, bypass gateway)"
+  - url: https://staging-api.ums.company.com/v1
+    description: Staging
+  - url: https://api.ums.company.com/v1
+    description: Production
+
+security:
+  - BearerAuth: []
+
+tags:
+  - name: Teams
+    description: Team lifecycle management
+  - name: Members
+    description: Team membership — add, remove, list
+
+paths:
+  /teams:
+    get:
+      operationId: listTeams
+      summary: List all active teams
+      description: Returns all teams with `status=ACTIVE`, paginated. Requires any authenticated user.
+      tags: [Teams]
+      parameters:
+        - name: page
+          in: query
+          schema: { type: integer, default: 0 }
+        - name: size
+          in: query
+          schema: { type: integer, default: 20, maximum: 100 }
+        - name: query
+          in: query
+          description: Search by team name
+          schema: { type: string, example: engineering }
+      responses:
+        '200':
+          description: Paginated team list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeamPage'
+              example:
+                content:
+                  - id: d4e5f6a7-b8c9-4d0e-af1b-2c3d4e5f6a7b
+                    name: Platform Engineering
+                    description: Core infrastructure and tooling team
+                    ownerId: f47ac10b-58cc-4372-a567-0e02b2c3d479
+                    status: ACTIVE
+                    maxMembers: 100
+                    memberCount: 8
+                    createdAt: '2026-04-01T08:00:00Z'
+                    updatedAt: '2026-05-01T10:00:00Z'
+                  - id: e5f6a7b8-c9d0-4e1f-b02c-3d4e5f6a7b8c
+                    name: Product Design
+                    description: UI/UX and product design
+                    ownerId: 55e8afa7-edad-440b-a444-de5179e00525
+                    status: ACTIVE
+                    maxMembers: 50
+                    memberCount: 5
+                    createdAt: '2026-04-15T09:00:00Z'
+                    updatedAt: '2026-04-15T09:00:00Z'
+                totalElements: 12
+                totalPages: 1
+                number: 0
+                size: 20
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+    post:
+      operationId: createTeam
+      summary: Create a new team
+      description: |
+        Creates a team. The requesting user is automatically added as `ADMIN` member.
+        Publishes `TEAM_CREATED` to Kinesis.
+      tags: [Teams]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateTeamRequest'
+            example:
+              name: Backend Squad
+              description: Owners of Auth, User, and Team services
+              maxMembers: 25
+      responses:
+        '201':
+          description: Team created — creator added as ADMIN member
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeamResponse'
+              example:
+                id: f6a7b8c9-d0e1-4f2a-b03d-4e5f6a7b8c9d
+                name: Backend Squad
+                description: Owners of Auth, User, and Team services
+                ownerId: 55e8afa7-edad-440b-a444-de5179e00525
+                status: ACTIVE
+                maxMembers: 25
+                memberCount: 1
+                createdAt: '2026-05-07T11:00:00Z'
+                updatedAt: '2026-05-07T11:00:00Z'
+        '400':
+          $ref: '#/components/responses/ValidationError'
+
+  /teams/my:
+    get:
+      operationId: listMyTeams
+      summary: List current user's teams
+      description: Returns all teams the authenticated user is a member of, with their per-team role.
+      tags: [Teams]
+      responses:
+        '200':
+          description: Teams the current user belongs to
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MyTeamPage'
+              example:
+                content:
+                  - id: d4e5f6a7-b8c9-4d0e-af1b-2c3d4e5f6a7b
+                    name: Platform Engineering
+                    status: ACTIVE
+                    memberCount: 8
+                    myRole: ADMIN
+                  - id: e5f6a7b8-c9d0-4e1f-b02c-3d4e5f6a7b8c
+                    name: Product Design
+                    status: ACTIVE
+                    memberCount: 5
+                    myRole: MEMBER
+                totalElements: 2
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /teams/{id}:
+    get:
+      operationId: getTeam
+      summary: Get a team by ID
+      description: Returns the team with current member count.
+      tags: [Teams]
+      parameters:
+        - $ref: '#/components/parameters/TeamId'
+      responses:
+        '200':
+          description: Team found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeamResponse'
+              example:
+                id: d4e5f6a7-b8c9-4d0e-af1b-2c3d4e5f6a7b
+                name: Platform Engineering
+                description: Core infrastructure and tooling team
+                ownerId: f47ac10b-58cc-4372-a567-0e02b2c3d479
+                status: ACTIVE
+                maxMembers: 100
+                memberCount: 8
+                createdAt: '2026-04-01T08:00:00Z'
+                updatedAt: '2026-05-01T10:00:00Z'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    delete:
+      operationId: archiveTeam
+      summary: Archive a team
+      description: |
+        Sets `status=ARCHIVED`. Members are retained for audit.
+        Publishes `TEAM_ARCHIVED` to Kinesis. Requires Team ADMIN role.
+      tags: [Teams]
+      parameters:
+        - $ref: '#/components/parameters/TeamId'
+      responses:
+        '204':
+          description: Team archived
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /teams/{id}/members:
+    get:
+      operationId: listMembers
+      summary: List team members
+      description: Returns all members with their per-team roles.
+      tags: [Members]
+      parameters:
+        - $ref: '#/components/parameters/TeamId'
+      responses:
+        '200':
+          description: Team members with their per-team roles
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/TeamMemberResponse'
+              example:
+                - id: a1b2c3d4-e5f6-7890-abcd-ef1234567890
+                  userId: f47ac10b-58cc-4372-a567-0e02b2c3d479
+                  email: admin@example.com
+                  fullName: Admin User
+                  role: ADMIN
+                  joinedAt: '2026-04-01T08:00:00Z'
+                - id: b2c3d4e5-f6a7-8901-bcde-f01234567891
+                  userId: 55e8afa7-edad-440b-a444-de5179e00525
+                  email: alice@example.com
+                  fullName: Alice Smith
+                  role: MEMBER
+                  joinedAt: '2026-04-10T14:30:00Z'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    post:
+      operationId: addMember
+      summary: Add a member to a team
+      description: |
+        Adds a user with a specific per-team role. Requires Team ADMIN role.
+        Publishes `TEAM_MEMBER_ADDED` to Kinesis. Will fail if team is at `maxMembers` capacity.
+      tags: [Members]
+      parameters:
+        - $ref: '#/components/parameters/TeamId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddMemberRequest'
+            examples:
+              add_member:
+                summary: Add as MEMBER (default)
+                value:
+                  userId: c2d3e4f5-a6b7-4c8d-9e0f-1a2b3c4d5e6f
+                  role: MEMBER
+              add_admin:
+                summary: Add as ADMIN
+                value:
+                  userId: c2d3e4f5-a6b7-4c8d-9e0f-1a2b3c4d5e6f
+                  role: ADMIN
+      responses:
+        '201':
+          description: Member added
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TeamMemberResponse'
+              example:
+                id: c3d4e5f6-a7b8-4c9d-0e1f-2a3b4c5d6e7f
+                userId: c2d3e4f5-a6b7-4c8d-9e0f-1a2b3c4d5e6f
+                email: bob@example.com
+                fullName: Bob Jones
+                role: MEMBER
+                joinedAt: '2026-05-07T11:30:00Z'
+        '409':
+          description: User is already a member of this team
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                status: 409
+                title: Conflict
+                detail: User is already a member of this team
+                code: ALREADY_A_MEMBER
+        '422':
+          description: Team is at maximum member capacity
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                status: 422
+                title: Unprocessable Entity
+                detail: Team has reached its maximum capacity of 100 members
+                code: TEAM_AT_CAPACITY
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /teams/{id}/members/{userId}:
+    delete:
+      operationId: removeMember
+      summary: Remove a member from a team
+      description: |
+        Removes the membership. Publishes `TEAM_MEMBER_REMOVED` to Kinesis.
+        Requires Team ADMIN role. Cannot remove the last ADMIN.
+      tags: [Members]
+      parameters:
+        - $ref: '#/components/parameters/TeamId'
+        - name: userId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+            example: 55e8afa7-edad-440b-a444-de5179e00525
+      responses:
+        '204':
+          description: Member removed
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Cannot remove the last ADMIN from a team
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                status: 409
+                title: Conflict
+                detail: Cannot remove the last ADMIN from a team
+                code: LAST_ADMIN_REMOVAL
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    TeamId:
+      name: id
+      in: path
+      required: true
+      description: Team UUID
+      schema:
+        type: string
+        format: uuid
+        example: d4e5f6a7-b8c9-4d0e-af1b-2c3d4e5f6a7b
+
+  schemas:
+    TeamResponse:
+      type: object
+      properties:
+        id:          { type: string, format: uuid }
+        name:        { type: string, example: Platform Engineering }
+        description:
+          type: string
+          description: Optional team description
+        ownerId:     { type: string, format: uuid }
+        status:      { type: string, enum: [ACTIVE, ARCHIVED] }
+        maxMembers:  { type: integer, example: 100 }
+        memberCount: { type: integer, example: 8 }
+        createdAt:   { type: string, format: date-time }
+        updatedAt:   { type: string, format: date-time }
+
+    MyTeamPage:
+      type: object
+      properties:
+        content:
+          type: array
+          items:
+            allOf:
+              - $ref: '#/components/schemas/TeamResponse'
+              - type: object
+                properties:
+                  myRole:
+                    type: string
+                    enum: [ADMIN, MEMBER, VIEWER]
+                    description: The authenticated user's role in this team
+        totalElements: { type: integer }
+
+    TeamPage:
+      type: object
+      properties:
+        content:       { type: array, items: { $ref: '#/components/schemas/TeamResponse' } }
+        totalElements: { type: integer, example: 12 }
+        totalPages:    { type: integer, example: 1 }
+        number:        { type: integer, example: 0 }
+        size:          { type: integer, example: 20 }
+
+    TeamMemberResponse:
+      type: object
+      properties:
+        id:       { type: string, format: uuid }
+        userId:   { type: string, format: uuid }
+        email:    { type: string, format: email, example: alice@example.com }
+        fullName: { type: string, example: Alice Smith }
+        role:
+          type: string
+          enum: [ADMIN, MEMBER, VIEWER]
+          description: Per-team role — independent of the user's global platform role
+        joinedAt: { type: string, format: date-time }
+
+    CreateTeamRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          maxLength: 100
+          example: Backend Squad
+        description:
+          type: string
+          maxLength: 500
+          example: Owners of Auth, User, and Team services
+        maxMembers:
+          type: integer
+          minimum: 1
+          maximum: 10000
+          default: 100
+          example: 25
+
+    AddMemberRequest:
+      type: object
+      required: [userId]
+      properties:
+        userId:
+          type: string
+          format: uuid
+          example: c2d3e4f5-a6b7-4c8d-9e0f-1a2b3c4d5e6f
+        role:
+          type: string
+          enum: [ADMIN, MEMBER, VIEWER]
+          default: MEMBER
+          example: MEMBER
+
+    ProblemDetail:
+      type: object
+      properties:
+        status: { type: integer }
+        title:  { type: string }
+        detail: { type: string }
+        code:   { type: string }
+
+  responses:
+    Unauthorized:
+      description: Authentication required
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            status: 401
+            title: Unauthorized
+            detail: JWT token is missing or invalid
+            code: TOKEN_INVALID
+    Forbidden:
+      description: Insufficient permissions — Team ADMIN role required
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            status: 403
+            title: Forbidden
+            detail: Team ADMIN role required to modify membership
+            code: TEAM_ADMIN_REQUIRED
+    NotFound:
+      description: Team or member not found
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            status: 404
+            title: Not Found
+            detail: Team with the specified ID was not found
+            code: TEAM_NOT_FOUND
+    Conflict:
+      description: Resource conflict
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+    ValidationError:
+      description: Request validation failed
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            status: 400
+            title: Bad Request
+            detail: name must not be blank
+            code: VALIDATION_ERROR

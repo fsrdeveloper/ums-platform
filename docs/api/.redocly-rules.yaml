@@ -1,0 +1,9 @@
+# Lint rules — referenced via: npx @redocly/cli lint --config .redocly-rules.yaml
+extends:
+  - recommended
+
+rules:
+  operation-summary: error
+  operation-description: warn
+  tag-description: warn
+  no-unused-components: warn

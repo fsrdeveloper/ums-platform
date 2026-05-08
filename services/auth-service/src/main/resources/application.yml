@@ -1,0 +1,93 @@
+spring:
+  application:
+    name: auth-service
+  mvc:
+    pathmatch:
+      use-suffix-pattern: false
+
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/ums_auth}
+    username: ${DB_USER:ums}
+    password: ${DB_PASSWORD:ums}
+    hikari:
+      maximum-pool-size: 20
+      minimum-idle: 5
+      connection-timeout: 30000
+
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    show-sql: false
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+        format_sql: true
+        default_schema: auth
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+    schemas: auth
+    default-schema: auth
+    clean-disabled: false
+
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: ${REDIS_PORT:6379}
+      password: ${REDIS_PASSWORD:}
+      timeout: 2000ms
+      lettuce:
+        pool:
+          max-active: 10
+          max-idle: 5
+
+  security:
+
+server:
+  port: 8081
+  error:
+    include-message: never
+    include-binding-errors: never
+
+jwt:
+  secret: ${JWT_SECRET:change-me-in-production-must-be-at-least-256-bits-long}
+  access-token-expiry-ms: ${JWT_ACCESS_EXPIRY_MS:900000}       # 15 minutes
+  refresh-token-expiry-ms: ${JWT_REFRESH_EXPIRY_MS:2592000000} # 30 days
+  issuer: ums-auth-service
+
+aws:
+  region: ${AWS_REGION:us-east-1}
+  kinesis:
+    stream-name: ${KINESIS_STREAM_NAME:ums-domain-events}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+  endpoint:
+    health:
+      show-details: when-authorized
+  metrics:
+    export:
+      prometheus:
+        enabled: true
+  tracing:
+    sampling:
+      probability: 1.0
+
+springdoc:
+  api-docs:
+    path: /api-docs
+  swagger-ui:
+    path: /swagger-ui.html
+    tags-sorter: alpha
+
+logging:
+  level:
+    com.ums: ${LOG_LEVEL:INFO}
+    org.springframework.security: WARN
+  pattern:
+    console: "%d{yyyy-MM-dd HH:mm:ss} [%thread] [%X{traceId}] %-5level %logger{36} - %msg%n"

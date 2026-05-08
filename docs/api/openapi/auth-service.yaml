@@ -1,0 +1,478 @@
+openapi: 3.1.0
+info:
+  title: UMS Auth Service
+  version: 1.0.0
+  description: |
+    Authentication and identity for the UMS platform.
+
+    **Handles:** Registration · Login · JWT token lifecycle · MFA (TOTP) · JWKS
+
+    **Async side-effects:** Every login and registration publishes a domain event
+    to Kinesis. User profiles are created asynchronously by User Service — not here.
+
+    **Token model:**
+    - Access token: 15-minute JWT, signed with HMAC-SHA384
+    - Refresh token: 30-day opaque token, stored as SHA-256 hash only
+  contact:
+    name: Squad Alpha — Identity
+    email: squad-alpha@ums.company.com
+  license:
+    name: Internal
+
+servers:
+  - url: http://localhost:8080/v1
+    description: "Local — API Gateway (docker compose up)"
+  - url: http://localhost:8081/v1
+    description: "Local — direct service port (debug only, bypass gateway)"
+  - url: https://staging-api.ums.company.com/v1
+    description: Staging
+  - url: https://api.ums.company.com/v1
+    description: Production
+
+tags:
+  - name: Authentication
+    description: Registration, login, token lifecycle
+  - name: MFA
+    description: TOTP multi-factor authentication
+  - name: JWKS
+    description: Public key set for JWT verification
+
+paths:
+  /.well-known/jwks.json:
+    get:
+      operationId: getJwks
+      summary: Get JSON Web Key Set
+      description: |
+        Returns the public key set used to verify JWT signatures.
+        Consumers should cache this and refresh when they encounter an unknown `kid`.
+
+        **Zero-downtime rotation:** Add new key → wait one TTL cycle (15 min) → remove old key.
+      tags: [JWKS]
+      security: []
+      responses:
+        '200':
+          description: JWKS document
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/JwksResponse'
+              example:
+                keys:
+                  - kty: oct
+                    use: sig
+                    alg: HS384
+                    kid: ums-signing-key-v1
+
+  /auth/register:
+    post:
+      operationId: register
+      summary: Register a new user
+      description: |
+        Creates credentials and publishes `USER_REGISTERED` to Kinesis.
+
+        User profile is created **asynchronously** by User Service — it will appear
+        in `GET /v1/users` within a few seconds of registration.
+      tags: [Authentication]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+            example:
+              email: alice@example.com
+              password: SecurePass123!
+              firstName: Alice
+              lastName: Smith
+      responses:
+        '201':
+          description: Registration successful — JWT returned immediately
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+              example:
+                accessToken: eyJhbGciOiJIUzM4NCJ9.eyJzdWIiOiI1NWU4YWZhNy1lZGFkLTQ0MGItYTQ0NC1kZTUxNzllMDA1MjUiLCJlbWFpbCI6ImFsaWNlQGV4YW1wbGUuY29tIiwicm9sZSI6Ik1FTUJFUiIsImF1dGhvcml0aWVzIjpbInVzZXJzOnJlYWQiLCJ0ZWFtczpyZWFkIiwidGVhbXM6d3JpdGUiXSwiZXhwIjoxNzQ2ODI4ODAwfQ.mock_signature
+                refreshToken: rt_a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2
+                userId: 55e8afa7-edad-440b-a444-de5179e00525
+                email: alice@example.com
+                fullName: Alice Smith
+                mfaEnabled: false
+        '409':
+          $ref: '#/components/responses/Conflict'
+          x-mock:
+            example:
+              status: 409
+              title: Conflict
+              detail: Email address alice@example.com is already registered
+              code: EMAIL_ALREADY_EXISTS
+        '400':
+          $ref: '#/components/responses/ValidationError'
+
+  /auth/login:
+    post:
+      operationId: login
+      summary: Authenticate user
+      description: |
+        Returns a JWT access token (15 min TTL) and refresh token (30 days).
+
+        If MFA is enabled on the account, `mfaCode` is **required**.
+        Omitting it when MFA is active returns `403 MFA_REQUIRED`.
+      tags: [Authentication]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+            examples:
+              standard:
+                summary: Standard login (no MFA)
+                value:
+                  email: alice@example.com
+                  password: SecurePass123!
+              with_mfa:
+                summary: Login with MFA code
+                value:
+                  email: admin@example.com
+                  password: AdminPass456!
+                  mfaCode: '847291'
+      responses:
+        '200':
+          description: Login successful
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+              examples:
+                member_login:
+                  summary: MEMBER role login
+                  value:
+                    accessToken: eyJhbGciOiJIUzM4NCJ9.eyJzdWIiOiI1NWU4YWZhNy1lZGFkLTQ0MGItYTQ0NC1kZTUxNzllMDA1MjUiLCJyb2xlIjoiTUVNQkVSIiwiYXV0aG9yaXRpZXMiOlsidXNlcnM6cmVhZCIsInRlYW1zOnJlYWQiLCJ0ZWFtczp3cml0ZSJdfQ.mock
+                    refreshToken: rt_member_a1b2c3d4e5f6a1b2c3d4
+                    userId: 55e8afa7-edad-440b-a444-de5179e00525
+                    email: alice@example.com
+                    fullName: Alice Smith
+                    mfaEnabled: false
+                admin_login:
+                  summary: ADMIN role login
+                  value:
+                    accessToken: eyJhbGciOiJIUzM4NCJ9.eyJzdWIiOiJhZG1pbi11c2VyLWlkIiwicm9sZSI6IkFETUlOIiwiYXV0aG9yaXRpZXMiOlsidXNlcnM6cmVhZCIsInVzZXJzOndyaXRlIiwidXNlcnM6ZGVsZXRlIiwidGVhbXM6cmVhZCIsInRlYW1zOndyaXRlIiwidGVhbXM6ZGVsZXRlIiwiYXVkaXQ6cmVhZCIsInJvbGVzOmFzc2lnbiJdfQ.mock
+                    refreshToken: rt_admin_x9y8z7w6v5u4x9y8z7w6
+                    userId: f47ac10b-58cc-4372-a567-0e02b2c3d479
+                    email: admin@example.com
+                    fullName: Admin User
+                    mfaEnabled: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: MFA code required or invalid
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                status: 403
+                title: Forbidden
+                detail: MFA code required for this account
+                code: MFA_REQUIRED
+
+  /auth/refresh:
+    post:
+      operationId: refreshToken
+      summary: Rotate refresh token
+      description: |
+        Revokes the submitted refresh token and issues a **new** access + refresh token pair.
+        Rotation happens on every call — never reuse a refresh token.
+      tags: [Authentication]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [refreshToken]
+              properties:
+                refreshToken:
+                  type: string
+                  description: The refresh token received from login or a previous refresh call
+                  example: rt_a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2
+      responses:
+        '200':
+          description: New token pair issued — previous refresh token is now invalid
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+              example:
+                accessToken: eyJhbGciOiJIUzM4NCJ9.eyJzdWIiOiI1NWU4YWZhNy1lZGFkLTQ0MGItYTQ0NC1kZTUxNzllMDA1MjUifQ.new_mock
+                refreshToken: rt_new_f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1f6e5d4c3b2a1
+                userId: 55e8afa7-edad-440b-a444-de5179e00525
+                email: alice@example.com
+                fullName: Alice Smith
+                mfaEnabled: false
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /auth/logout:
+    post:
+      operationId: logout
+      summary: Revoke session
+      description: |
+        Revokes all refresh tokens for the current user and blacklists the access token in Redis.
+        Any subsequent request with the same access token will return 401.
+      tags: [Authentication]
+      security:
+        - BearerAuth: []
+      responses:
+        '204':
+          description: Session revoked — all tokens invalidated
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /auth/mfa/setup:
+    post:
+      operationId: setupMfa
+      summary: Generate TOTP secret
+      description: |
+        Generates a TOTP secret and `otpauth://` URL. Scan the URL with Google Authenticator,
+        Authy, or any TOTP app. MFA is **not active** until you call `POST /auth/mfa/confirm`
+        with a valid code.
+      tags: [MFA]
+      security:
+        - BearerAuth: []
+      responses:
+        '200':
+          description: TOTP secret generated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MfaSetupResponse'
+              example:
+                secret: JBSWY3DPEHPK3PXP
+                otpAuthUrl: otpauth://totp/UMS:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=UMS&algorithm=SHA1&digits=6&period=30
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+  /auth/mfa/confirm:
+    post:
+      operationId: confirmMfa
+      summary: Activate MFA
+      description: |
+        Validates a live TOTP code from the authenticator app and enables MFA on the account.
+        After this, all future logins require `mfaCode`.
+      tags: [MFA]
+      security:
+        - BearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties:
+                code:
+                  type: string
+                  minLength: 6
+                  maxLength: 6
+                  pattern: '^\d{6}$'
+                  example: '847291'
+      responses:
+        '204':
+          description: MFA activated — all future logins require a TOTP code
+        '400':
+          description: Invalid or expired TOTP code
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/ProblemDetail'
+              example:
+                status: 400
+                title: Bad Request
+                detail: TOTP code is invalid or has expired
+                code: INVALID_MFA_CODE
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: JWT access token from `POST /auth/login`. 15-minute TTL.
+
+  headers:
+    XRequestId:
+      description: Unique request correlation ID for distributed tracing
+      schema:
+        type: string
+        format: uuid
+        example: 7f3a9c12-4e5b-4f8d-9a2b-1c3d4e5f6a7b
+
+  schemas:
+    RegisterRequest:
+      type: object
+      required: [email, password, firstName, lastName]
+      properties:
+        email:
+          type: string
+          format: email
+          example: alice@example.com
+        password:
+          type: string
+          minLength: 8
+          maxLength: 72
+          description: bcrypt(cost=12). Never stored in plain text.
+        firstName:
+          type: string
+          maxLength: 100
+          example: Alice
+        lastName:
+          type: string
+          maxLength: 100
+          example: Smith
+
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+          example: alice@example.com
+        password:
+          type: string
+          example: SecurePass123!
+        mfaCode:
+          type: string
+          minLength: 6
+          maxLength: 6
+          description: Required if MFA is enabled on the account
+          example: '847291'
+
+    AuthResponse:
+      type: object
+      properties:
+        accessToken:
+          type: string
+          description: "JWT access token — embed as Authorization: Bearer <token>. 15-minute TTL."
+        refreshToken:
+          type: string
+          description: Opaque refresh token. 30-day TTL. Rotate on every use.
+        userId:
+          type: string
+          format: uuid
+          example: 55e8afa7-edad-440b-a444-de5179e00525
+        email:
+          type: string
+          format: email
+          example: alice@example.com
+        fullName:
+          type: string
+          example: Alice Smith
+        mfaEnabled:
+          type: boolean
+          example: false
+
+    MfaSetupResponse:
+      type: object
+      properties:
+        secret:
+          type: string
+          description: Base32-encoded TOTP secret. Store securely — show once only.
+          example: JBSWY3DPEHPK3PXP
+        otpAuthUrl:
+          type: string
+          description: otpauth:// URL — encode as QR code for authenticator apps
+          example: otpauth://totp/UMS:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=UMS
+
+    JwksResponse:
+      type: object
+      properties:
+        keys:
+          type: array
+          items:
+            type: object
+            properties:
+              kty: { type: string, example: oct }
+              use: { type: string, example: sig }
+              alg: { type: string, example: HS384 }
+              kid: { type: string, example: ums-signing-key-v1 }
+
+    ProblemDetail:
+      type: object
+      description: RFC 7807 Problem Details
+      properties:
+        status:
+          type: integer
+          example: 400
+        title:
+          type: string
+          example: Bad Request
+        detail:
+          type: string
+          example: email must be a valid email address
+        type:
+          type: string
+          format: uri
+          example: https://ums.company.com/problems/validation-error
+        code:
+          type: string
+          example: VALIDATION_ERROR
+
+  responses:
+    Unauthorized:
+      description: Authentication required or token invalid/expired
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            status: 401
+            title: Unauthorized
+            detail: JWT token has expired or is invalid
+            code: TOKEN_INVALID
+    Forbidden:
+      description: Insufficient permissions
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            status: 403
+            title: Forbidden
+            detail: Insufficient permissions to perform this action
+            code: INSUFFICIENT_PERMISSIONS
+    Conflict:
+      description: Resource already exists
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            status: 409
+            title: Conflict
+            detail: Email address is already registered
+            code: EMAIL_ALREADY_EXISTS
+    ValidationError:
+      description: Request validation failed
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/ProblemDetail'
+          example:
+            status: 400
+            title: Bad Request
+            detail: email must be a valid email address
+            code: VALIDATION_ERROR

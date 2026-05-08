@@ -1,0 +1,24 @@
+# Redocly configuration
+# Hosted portal: https://app.redocly.com
+# Push command:  npx @redocly/cli push --organization <your-org-slug>
+#
+# Local commands:
+#   npm run lint          → validate all specs
+#   npm run mock          → mock server on :8080 (no real services needed)
+#   npm run preview       → live docs preview
+
+apis:
+  auth-service@v1:
+    root: openapi/auth-service.yaml
+
+  user-service@v1:
+    root: openapi/user-service.yaml
+
+  team-service@v1:
+    root: openapi/team-service.yaml
+
+# Portal landing page
+catalog:
+  separateVersion: true
+
+# index.md is picked up automatically by Redocly as the portal homepage
